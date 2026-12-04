@@ -1,8 +1,8 @@
 {
- "version": "20261101",
- "dumpDate": "2026-11-01",
- "N": 7260699,
- "E": 715660736,
+ "version": "20261201",
+ "dumpDate": "2026-12-01",
+ "N": 7272845,
+ "E": 717825684,
  "slotBytes": 2048,
  "chunkBytes": 50331648,
  "tkeyBlockBytes": 16384,
@@ -77,30 +77,31 @@
    1,
    2,
    3,
-   0
+   0,
+   1
   ],
   "tid": [
-   1,
    2,
+   1,
    3,
    0
   ],
   "tkey": [
-   1,
    2,
-   0
+   0,
+   1
   ]
  },
  "slots": {
-  "out": 777926,
-  "in": 737190,
-  "tid": 75252
+  "out": 780750,
+  "in": 739714,
+  "tid": 75379
  },
- "tkeyBlocks": 6825,
+ "tkeyBlocks": 6836,
  "index": {
-  "out": "/map/v20261101/out.idx",
-  "in": "/map/v20261101/in.idx",
-  "tid": "/map/v20261101/tid.idx",
-  "tkey": "/map/v20261101/tkey.idx"
+  "out": "/map/v20261201/out.idx",
+  "in": "/map/v20261201/in.idx",
+  "tid": "/map/v20261201/tid.idx",
+  "tkey": "/map/v20261201/tkey.idx"
  }
 }
