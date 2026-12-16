@@ -7,15 +7,28 @@
 // a verified file is recorded in run.json (with size and mtime) so later runs skip the hash.
 // Exit 2 means no complete run was found: the current map stays live. --check only prints the
 // run it would fetch (`run=YYYYMMDD`, for the refresh workflow) and downloads nothing.
+// Exit 3 means neither dumps.wikimedia.org nor the mirror answered, after retries: also nothing
+// to do but try again later.
+//
+// Every request is retried on timeouts, network errors and 5xx answers; the run list, status
+// and md5sums come from dumps.wikimedia.org, or from the mirror when it doesn't answer.
+// DUMPS_OFFICIAL and DUMPS_MIRROR replace the two base URLs, and DUMPS_RETRY_WAITS (comma-
+// separated ms) the waits between tries, and DUMPS_STALL_MS how long a download may go without
+// data before it resumes, for testing these paths.
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { describe, fetchRetry, textFetcher, Unreachable } from './lib/fetch.mjs';
 
-const OFFICIAL = 'https://dumps.wikimedia.org/enwiki';
-const MIRROR = 'https://mirror.accum.se/mirror/wikimedia.org/dumps/enwiki';
+const OFFICIAL = process.env.DUMPS_OFFICIAL ?? 'https://dumps.wikimedia.org/enwiki';
+const MIRROR = process.env.DUMPS_MIRROR ?? 'https://mirror.accum.se/mirror/wikimedia.org/dumps/enwiki';
+const RETRY = process.env.DUMPS_RETRY_WAITS ? { waits: process.env.DUMPS_RETRY_WAITS.split(',').map(Number) } : {};
+// resumed tries per host for one dump file, and how long a download may go without data
+const RESUMES = 3;
+const STALL_MS = +(process.env.DUMPS_STALL_MS ?? 120_000);
 // dumpstatus.json job → file suffix
 const TABLES = {
   pagetable: 'page',
@@ -28,15 +41,11 @@ const TABLES = {
 const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
 
-async function getText(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${res.status} ${url}`);
-  return res.text();
-}
+const getText = textFetcher([{ name: 'dumps.wikimedia.org', base: OFFICIAL }, { name: 'mirror', base: MIRROR }], RETRY);
 
 // Monthly runs are dated the 1st; the 20th runs are skipped.
 async function findRun() {
-  const listing = await getText(`${OFFICIAL}/`);
+  const listing = await getText('');
   const runs = [...listing.matchAll(/href="(\d{6}01)\/"/g)].map((m) => m[1]).sort().reverse();
   for (const run of runs.slice(0, 3)) {
     if (await runFiles(run)) return run;
@@ -47,7 +56,7 @@ async function findRun() {
 
 // The five files with their sizes, or null if any table job isn't done.
 async function runFiles(run) {
-  const status = JSON.parse(await getText(`${OFFICIAL}/${run}/dumpstatus.json`));
+  const status = JSON.parse(await getText(`${run}/dumpstatus.json`));
   const files = [];
   for (const [job, table] of Object.entries(TABLES)) {
     const j = status.jobs[job];
@@ -59,7 +68,7 @@ async function runFiles(run) {
 }
 
 async function md5sums(run) {
-  const text = await getText(`${OFFICIAL}/${run}/enwiki-${run}-md5sums.txt`);
+  const text = await getText(`${run}/enwiki-${run}-md5sums.txt`);
   return new Map(text.trim().split('\n').map((l) => { const [md5, name] = l.trim().split(/\s+/); return [name, md5]; }));
 }
 
@@ -69,47 +78,69 @@ async function md5File(path) {
   return hash.digest('hex');
 }
 
-// Fetch to <name>.part, resuming with a Range request if a partial file is there.
+// Fetch to <name>.part, resuming with a Range request if a partial file is there. Each host gets
+// a few resumed tries before the next one takes over from the same byte.
 async function fetchFile(run, file, path) {
   const part = `${path}.part`;
+  const have = () => (existsSync(part) ? statSync(part).size : 0);
   for (const base of [MIRROR, OFFICIAL]) {
-    const have = existsSync(part) ? statSync(part).size : 0;
-    if (have === file.size) break;
-    const url = `${base}/${run}/${file.name}`;
-    const res = await fetch(url, have ? { headers: { Range: `bytes=${have}-` } } : {});
-    if (!(res.ok && (have ? res.status === 206 : res.status === 200))) {
-      console.log(`  ${res.status} from ${base === MIRROR ? 'mirror' : 'dumps.wikimedia.org'}`);
-      await res.body?.cancel();
-      continue;
-    }
-    const t0 = Date.now();
-    let got = 0, lastLog = 0;
-    const body = Readable.fromWeb(res.body);
-    body.on('data', (c) => {
-      got += c.length;
-      if (Date.now() - lastLog > 15000) {
-        lastLog = Date.now();
-        const mbps = got / 1e6 / ((Date.now() - t0) / 1000);
-        console.log(`  ${(((have + got) / file.size) * 100).toFixed(1)}% at ${mbps.toFixed(1)} MB/s`);
+    const where = base === MIRROR ? 'mirror' : 'dumps.wikimedia.org';
+    for (let tries = 0; tries < RESUMES && have() < file.size; tries++) {
+      const from = have();
+      let res;
+      try {
+        res = await fetchRetry(`${base}/${run}/${file.name}`, from ? { headers: { Range: `bytes=${from}-` } } : {}, RETRY);
+      } catch (e) {
+        console.log(`  ${where} unreachable (${describe(e)})`);
+        break;
       }
-    });
-    try {
-      await pipeline(body, createWriteStream(part, { flags: have ? 'a' : 'w' }));
-    } catch (e) {
-      console.log(`  interrupted (${e.message}); retrying`);
+      if (!(res.ok && (from ? res.status === 206 : res.status === 200))) {
+        console.log(`  ${res.status} from ${where}`);
+        await res.body?.cancel();
+        break;
+      }
+      const t0 = Date.now();
+      let got = 0, lastLog = 0, stall;
+      const body = Readable.fromWeb(res.body);
+      // a connection that stays open but sends nothing would otherwise hang the step
+      const arm = () => { clearTimeout(stall); stall = setTimeout(() => body.destroy(new Error(`no data for ${STALL_MS / 1000} s`)), STALL_MS); };
+      arm();
+      body.on('data', (c) => {
+        arm();
+        got += c.length;
+        if (Date.now() - lastLog > 15000) {
+          lastLog = Date.now();
+          const mbps = got / 1e6 / ((Date.now() - t0) / 1000);
+          console.log(`  ${(((from + got) / file.size) * 100).toFixed(1)}% at ${mbps.toFixed(1)} MB/s`);
+        }
+      });
+      try {
+        await pipeline(body, createWriteStream(part, { flags: from ? 'a' : 'w' }));
+      } catch (e) {
+        console.log(`  interrupted at ${((have() / file.size) * 100).toFixed(1)}% (${describe(e)}); resuming`);
+      } finally {
+        clearTimeout(stall);
+      }
     }
-    if (statSync(part).size === file.size) break;
+    if (have() === file.size) break;
   }
   if (!existsSync(part) || statSync(part).size !== file.size) throw new Error(`${file.name}: download incomplete`);
   renameSync(part, path);
 }
 
-const run = opt('--run') ?? (await findRun());
+let run, files;
+try {
+  run = opt('--run') ?? (await findRun());
+  files = run && (await runFiles(run));
+} catch (e) {
+  if (!(e instanceof Unreachable)) throw e;
+  console.log(`Wikimedia dumps unreachable (${e.message}). The current map stays live.`);
+  process.exit(3);
+}
 if (!run) {
   console.log('No complete monthly run found. The current map stays live.');
   process.exit(2);
 }
-const files = await runFiles(run);
 if (!files) {
   console.log(`${run}: tables not finished. The current map stays live.`);
   process.exit(2);

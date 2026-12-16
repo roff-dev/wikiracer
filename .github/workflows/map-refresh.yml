@@ -37,16 +37,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
 
+      # download.mjs retries each request and falls back to the mirror; if neither answers it
+      # exits 3, which only skips today's run (with a warning): tomorrow's tries again
       - name: Is there a newer dump?
         id: check
+        timeout-minutes: 25
         env:
           RUN: ${{ inputs.run }}
           FORCE: ${{ inputs.force }}
@@ -56,6 +59,10 @@ jobs:
             set +e; out=$(node pipeline/download.mjs --check); code=$?; set -e
             echo "$out"
             if [ $code -eq 2 ]; then echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+            if [ $code -eq 3 ]; then
+              echo "::warning title=Map refresh skipped::Wikimedia dumps unreachable after retries; the next daily run tries again"
+              echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
             [ $code -eq 0 ] || exit $code
             run=$(echo "$out" | sed -n 's/^run=//p')
           fi
@@ -64,8 +71,10 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "go=$go" >> "$GITHUB_OUTPUT"
 
+      # about 11 GB; the 1 December run took 80 minutes at 5 MB/s, so this leaves room
       - name: Download
         if: steps.check.outputs.go == 'true'
+        timeout-minutes: 150
         run: node pipeline/download.mjs --run ${{ steps.check.outputs.run }}
 
       - name: Graph
